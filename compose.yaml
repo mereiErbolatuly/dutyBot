@@ -1,0 +1,30 @@
+services:
+  postgres:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: dutybot
+      POSTGRES_USER: dutybot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dutybot_local_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dutybot -d dutybot"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  dutybot:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      BOT_TIMEZONE: ${BOT_TIMEZONE:-Asia/Almaty}
+      PORT: 8080
+      DATABASE_URL: postgresql://dutybot:${POSTGRES_PASSWORD:-dutybot_local_password}@postgres:5432/dutybot?sslmode=disable
+
+volumes:
+  postgres_data:
