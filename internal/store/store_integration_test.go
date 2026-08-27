@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestPostgresRoundTrip(t *testing.T) {
@@ -31,22 +32,59 @@ func TestPostgresRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = repository.Update(ctx, chatID, func(chat *Chat) error {
-		if chat.Title != "integration-test" || chat.NextAbsID != 2 {
-			t.Fatalf("chat metadata was not persisted: %#v", chat)
-		}
-		if got := chat.Members[10]; got == nil || got.Name != "Alice" || !got.Active {
-			t.Fatalf("member was not persisted: %#v", got)
-		}
-		if len(chat.Absences) != 1 || chat.Absences[0].To != "2026-08-25" {
-			t.Fatalf("absence was not persisted: %#v", chat.Absences)
-		}
-		if got := chat.Duties["2026-08-23"]; len(got) != 1 || got[0].Status != "completed" {
-			t.Fatalf("duty was not persisted: %#v", got)
-		}
-		return nil
-	})
+	chat, err := repository.Get(ctx, chatID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if chat.Title != "integration-test" || chat.NextAbsID != 2 {
+		t.Fatalf("chat metadata was not persisted: %#v", chat)
+	}
+	if got := chat.Members[10]; got == nil || got.Name != "Alice" || !got.Active {
+		t.Fatalf("member was not persisted: %#v", got)
+	}
+	if len(chat.Absences) != 1 || chat.Absences[0].To != "2026-08-25" {
+		t.Fatalf("absence was not persisted: %#v", chat.Absences)
+	}
+	if got := chat.Duties["2026-08-23"]; len(got) != 1 || got[0].Status != "completed" {
+		t.Fatalf("duty was not persisted: %#v", got)
+	}
+
+	chat.Title = "must-not-be-saved"
+	stored, err := repository.Get(ctx, chatID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Title != "integration-test" {
+		t.Fatalf("Get persisted an in-memory change: title = %q", stored.Title)
+	}
+}
+
+func TestPostgresGetDoesNotCreateChat(t *testing.T) {
+	databaseURL := os.Getenv("TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	repository, err := Open(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+
+	chatID := -time.Now().UnixNano()
+	chat, err := repository.Get(ctx, chatID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Members) != 0 || len(chat.Absences) != 0 || len(chat.Duties) != 0 {
+		t.Fatalf("new chat is not empty: %#v", chat)
+	}
+
+	var count int
+	if err := repository.pool.QueryRow(ctx, `SELECT count(*) FROM chats WHERE chat_id = $1`, chatID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("Get created chat %d in the database", chatID)
 	}
 }

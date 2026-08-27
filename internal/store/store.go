@@ -75,6 +75,31 @@ func (s *Store) Close() {
 	s.pool.Close()
 }
 
+// Get loads one chat in a read-only transaction. If the chat has not been
+// persisted yet, it returns an empty state without creating a database row.
+func (s *Store) Get(parent context.Context, chatID int64) (*Chat, error) {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	chat, err := loadChat(ctx, tx, chatID, false)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return newChat(), nil
+		}
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("finish reading chat %d: %w", chatID, err)
+	}
+	return chat, nil
+}
+
 // Update locks one chat, loads its state, applies fn and saves all changes in
 // a single PostgreSQL transaction.
 func (s *Store) Update(parent context.Context, chatID int64, fn func(*Chat) error) error {
@@ -89,7 +114,7 @@ func (s *Store) Update(parent context.Context, chatID int64, fn func(*Chat) erro
 	if _, err := tx.Exec(ctx, `INSERT INTO chats (chat_id) VALUES ($1) ON CONFLICT DO NOTHING`, chatID); err != nil {
 		return err
 	}
-	chat, err := loadChat(ctx, tx, chatID)
+	chat, err := loadChat(ctx, tx, chatID, true)
 	if err != nil {
 		return err
 	}
@@ -124,10 +149,17 @@ func (s *Store) ChatIDs(parent context.Context) ([]int64, error) {
 	return ids, rows.Err()
 }
 
-func loadChat(ctx context.Context, tx pgx.Tx, chatID int64) (*Chat, error) {
-	chat := &Chat{Members: make(map[int64]*Member), Duties: make(map[string][]Duty)}
-	if err := tx.QueryRow(ctx, `
-		SELECT title, next_absence_id FROM chats WHERE chat_id = $1 FOR UPDATE`, chatID).
+func newChat() *Chat {
+	return &Chat{Members: make(map[int64]*Member), Duties: make(map[string][]Duty), NextAbsID: 1}
+}
+
+func loadChat(ctx context.Context, tx pgx.Tx, chatID int64, forUpdate bool) (*Chat, error) {
+	chat := newChat()
+	query := `SELECT title, next_absence_id FROM chats WHERE chat_id = $1`
+	if forUpdate {
+		query += ` FOR UPDATE`
+	}
+	if err := tx.QueryRow(ctx, query, chatID).
 		Scan(&chat.Title, &chat.NextAbsID); err != nil {
 		return nil, err
 	}

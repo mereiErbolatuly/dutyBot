@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project version="4">
   <component name="DataSourceManagerImpl" format="xml" multifile-model="true">
-    <data-source source="LOCAL" name="dutyBot" uuid="6fe89c46-b04e-45ee-8efc-eb3887696e6a">
+    <data-source source="LOCAL" name="dutyBott" uuid="746449f1-e56e-43d5-8d65-069fe029fa84">
       <driver-ref>postgresql</driver-ref>
       <synchronize>true</synchronize>
       <jdbc-driver>org.postgresql.Driver</jdbc-driver>
-      <jdbc-url>jdbc:postgresql://ep-shy-term-ayqsoay6.c-5.us-east-2.aws.neon.tech:5432/dutyBot</jdbc-url>
+      <jdbc-url>jdbc:postgresql://ep-shy-term-ayqsoay6-pooler.c-5.us-east-2.aws.neon.tech:5432/dutyBot?sslmode=require</jdbc-url>
       <jdbc-additional-properties>
         <property name="com.intellij.clouds.kubernetes.db.host.port" />
         <property name="com.intellij.clouds.kubernetes.db.enabled" value="false" />

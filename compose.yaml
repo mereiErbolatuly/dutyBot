@@ -1,8 +1,35 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-dutybot}"
+      POSTGRES_USER: "${POSTGRES_USER:-dutybot}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-dutybot}"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - dutybot-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dutybot} -d ${POSTGRES_DB:-dutybot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   dutybot:
     build: .
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-dutybot}:${POSTGRES_PASSWORD:-dutybot}@postgres:5432/${POSTGRES_DB:-dutybot}?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
-      - "${PORT:-8080}:${PORT:-8080}"
+      - "${PORT:-8080}:8080"
+
+volumes:
+  dutybot-postgres-data:

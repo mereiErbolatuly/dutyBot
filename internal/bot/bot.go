@@ -28,12 +28,10 @@ const helpText = `<b>Бот дежурств</b>
 /absence ГГГГ-ММ-ДД ГГГГ-ММ-ДД — указать отсутствие
 /absences — мои отсутствия
 /absence_delete ID — удалить отсутствие
-/done [ГГГГ-ММ-ДД] — подтвердить свое дежурство
-/miss [ГГГГ-ММ-ДД] — отметить свое дежурство пропущенным
-/report [ГГГГ-ММ] — отчет за месяц
+/report — отчет за текущий и прошлый месяц
 /help — эта справка
 
-Будущие дни пересчитываются после каждого изменения. Пропущенное дежурство не засчитывается, поэтому участник автоматически догонит остальных.`
+Будущие дни пересчитываются после каждого изменения.`
 
 type Bot struct {
 	token    string
@@ -121,36 +119,48 @@ func (b *Bot) handle(ctx context.Context, m *message) {
 		return
 	}
 
-	var response string
-	err := b.store.Update(ctx, m.Chat.ID, func(c *store.Chat) error {
-		c.Title = m.Chat.Title
-		today := day(time.Now().In(b.location))
-		schedule.Finalize(c, today)
+	today := day(time.Now().In(b.location))
+	if isReadCommand(command) {
+		c, err := b.store.Get(ctx, m.Chat.ID)
+		if err != nil {
+			b.log.Error("read command", "command", command, "error", err)
+			b.reply(ctx, m.Chat.ID, "Не удалось получить данные. Попробуйте еще раз.")
+			return
+		}
+		var response string
 		switch command {
-		case "join":
-			response = join(c, m.From, args, today)
-		case "leave":
-			response = leave(c, m.From.ID)
 		case "members":
 			response = members(c)
 		case "today":
 			response = todayText(c, today)
 		case "week":
 			response = weekText(c, today)
-		case "absence":
-			response = addAbsence(c, m.From.ID, args, today)
 		case "absences":
 			response = absences(c, m.From.ID)
+		case "report":
+			response = report(c, today)
+		}
+		b.reply(ctx, m.Chat.ID, response)
+		return
+	}
+	if !isWriteCommand(command) {
+		b.reply(ctx, m.Chat.ID, "Не знаю эту команду. Нажмите /help.")
+		return
+	}
+
+	var response string
+	err := b.store.Update(ctx, m.Chat.ID, func(c *store.Chat) error {
+		c.Title = m.Chat.Title
+		schedule.Finalize(c, today)
+		switch command {
+		case "join":
+			response = join(c, m.From, args, today)
+		case "leave":
+			response = leave(c, m.From.ID)
+		case "absence":
+			response = addAbsence(c, m.From.ID, args, today)
 		case "absence_delete":
 			response = deleteAbsence(c, m.From.ID, args)
-		case "done":
-			response = setDutyStatus(c, m.From.ID, args, today, "completed")
-		case "miss":
-			response = setDutyStatus(c, m.From.ID, args, today, "missed")
-		case "report":
-			response = report(c, args, today)
-		default:
-			response = "Не знаю эту команду. Нажмите /help."
 		}
 		// A newly joined first member must receive today's still-empty slot.
 		schedule.Finalize(c, today)
@@ -161,6 +171,24 @@ func (b *Bot) handle(ctx context.Context, m *message) {
 		response = "Не удалось сохранить изменения. Попробуйте еще раз."
 	}
 	b.reply(ctx, m.Chat.ID, response)
+}
+
+func isReadCommand(command string) bool {
+	switch command {
+	case "members", "today", "week", "absences", "report":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWriteCommand(command string) bool {
+	switch command {
+	case "join", "leave", "absence", "absence_delete":
+		return true
+	default:
+		return false
+	}
 }
 
 func join(c *store.Chat, u user, args string, today time.Time) string {
@@ -214,7 +242,7 @@ func members(c *store.Chat) string {
 }
 
 func todayText(c *store.Chat, today time.Time) string {
-	member := schedule.Finalize(c, today)
+	member := schedule.Preview(c, today, 1)[0].Member
 	if member == nil {
 		return "Сегодня дежурного нет: все отсутствуют или список участников пуст."
 	}
@@ -291,39 +319,22 @@ func deleteAbsence(c *store.Chat, userID int64, args string) string {
 	return "Отсутствие с таким ID не найдено."
 }
 
-func setDutyStatus(c *store.Chat, userID int64, args string, today time.Time, status string) string {
-	date := today
-	if strings.TrimSpace(args) != "" {
-		parsed, err := time.ParseInLocation(schedule.DateLayout, strings.TrimSpace(args), today.Location())
-		if err != nil || parsed.After(today) {
-			return "Укажите сегодняшнюю или прошедшую дату: ГГГГ-ММ-ДД"
-		}
-		date = parsed
-	}
-	key := date.Format(schedule.DateLayout)
-	for i := len(c.Duties[key]) - 1; i >= 0; i-- {
-		if c.Duties[key][i].UserID == userID && c.Duties[key][i].Status != "cancelled" {
-			c.Duties[key][i].Status = status
-			if status == "missed" && key == today.Format(schedule.DateLayout) {
-				schedule.Finalize(c, today)
-			}
-			if status == "completed" {
-				return "✅ Дежурство отмечено выполненным."
-			}
-			return "⚠️ Дежурство отмечено пропущенным. Оно не засчитано, график скорректирован."
+func report(c *store.Chat, today time.Time) string {
+	currentMonth := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, today.Location())
+	months := []time.Time{currentMonth, currentMonth.AddDate(0, -1, 0)}
+	sections := make([]string, 0, len(months))
+	for _, month := range months {
+		if section, ok := reportMonth(c, month.Format("2006-01")); ok {
+			sections = append(sections, section)
 		}
 	}
-	return "На эту дату вы не были назначены дежурным."
+	if len(sections) == 0 {
+		return "Нет данных за текущий и прошлый месяц."
+	}
+	return strings.Join(sections, "\n\n")
 }
 
-func report(c *store.Chat, args string, today time.Time) string {
-	month := strings.TrimSpace(args)
-	if month == "" {
-		month = today.Format("2006-01")
-	}
-	if _, err := time.Parse("2006-01", month); err != nil {
-		return "Формат: /report ГГГГ-ММ"
-	}
+func reportMonth(c *store.Chat, month string) (string, bool) {
 	type row struct {
 		member       *store.Member
 		done, missed []string
@@ -332,6 +343,7 @@ func report(c *store.Chat, args string, today time.Time) string {
 	for id, member := range c.Members {
 		rows[id] = &row{member: member}
 	}
+	hasData := false
 	for date, duties := range c.Duties {
 		if !strings.HasPrefix(date, month+"-") {
 			continue
@@ -341,6 +353,7 @@ func report(c *store.Chat, args string, today time.Time) string {
 			if r == nil || duty.Status == "cancelled" {
 				continue
 			}
+			hasData = true
 			short := date[8:10]
 			if duty.Status == "missed" {
 				r.missed = append(r.missed, short)
@@ -348,6 +361,9 @@ func report(c *store.Chat, args string, today time.Time) string {
 				r.done = append(r.done, short)
 			}
 		}
+	}
+	if !hasData {
+		return "", false
 	}
 	list := make([]*row, 0, len(rows))
 	for _, r := range rows {
@@ -368,7 +384,7 @@ func report(c *store.Chat, args string, today time.Time) string {
 		}
 		out.WriteByte('\n')
 	}
-	return strings.TrimSpace(out.String())
+	return strings.TrimSpace(out.String()), true
 }
 
 func cancelToday(c *store.Chat, userID int64, today time.Time) {
