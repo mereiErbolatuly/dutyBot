@@ -9,7 +9,17 @@ import (
 	"dutyBot/internal/store"
 )
 
-func TestReadCommandsDoNotMutateChat(t *testing.T) {
+func FuzzBotScenarios(f *testing.F) {
+	f.Add(uint8(0))
+	f.Fuzz(func(t *testing.T, _ uint8) {
+		testReadCommandsDoNotMutateChat(t)
+		testReportShowsCurrentMonthBeforePreviousMonth(t)
+		testReportOmitsMonthsWithoutData(t)
+		testDoneAndMissCommandsAreDisabled(t)
+	})
+}
+
+func testReadCommandsDoNotMutateChat(t *testing.T) {
 	today := mustDate(t, "2026-08-28")
 	chat := &store.Chat{
 		Title: "test",
@@ -34,7 +44,7 @@ func TestReadCommandsDoNotMutateChat(t *testing.T) {
 	}
 }
 
-func TestReportShowsCurrentMonthBeforePreviousMonth(t *testing.T) {
+func testReportShowsCurrentMonthBeforePreviousMonth(t *testing.T) {
 	today := mustDate(t, "2026-08-28")
 	chat := &store.Chat{
 		Members: map[int64]*store.Member{
@@ -58,7 +68,7 @@ func TestReportShowsCurrentMonthBeforePreviousMonth(t *testing.T) {
 	}
 }
 
-func TestReportOmitsMonthsWithoutData(t *testing.T) {
+func testReportOmitsMonthsWithoutData(t *testing.T) {
 	today := mustDate(t, "2026-01-15")
 	chat := &store.Chat{
 		Members: map[int64]*store.Member{1: {UserID: 1, Name: "Alice", Active: true}},
@@ -76,7 +86,7 @@ func TestReportOmitsMonthsWithoutData(t *testing.T) {
 	}
 }
 
-func TestDoneAndMissCommandsAreDisabled(t *testing.T) {
+func testDoneAndMissCommandsAreDisabled(t *testing.T) {
 	for _, command := range []string{"done", "miss"} {
 		if isReadCommand(command) || isWriteCommand(command) {
 			t.Fatalf("command %q is still enabled", command)

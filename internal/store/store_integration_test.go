@@ -7,7 +7,18 @@ import (
 	"time"
 )
 
-func TestPostgresRoundTrip(t *testing.T) {
+func FuzzPostgresIntegration(f *testing.F) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		f.Skip("TEST_DATABASE_URL is not set")
+	}
+	f.Add(uint8(0))
+	f.Fuzz(func(t *testing.T, _ uint8) {
+		testPostgresRoundTrip(t)
+		testPostgresGetDoesNotCreateChat(t)
+	})
+}
+
+func testPostgresRoundTrip(t *testing.T) {
 	databaseURL := os.Getenv("TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
@@ -59,7 +70,7 @@ func TestPostgresRoundTrip(t *testing.T) {
 	}
 }
 
-func TestPostgresGetDoesNotCreateChat(t *testing.T) {
+func testPostgresGetDoesNotCreateChat(t *testing.T) {
 	databaseURL := os.Getenv("TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set")

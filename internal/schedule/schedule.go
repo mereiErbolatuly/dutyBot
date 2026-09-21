@@ -14,6 +14,13 @@ type Day struct {
 	Member *store.Member
 }
 
+type planningState struct {
+	lastAssignedUserID int64
+	lastDutyByUser     map[int64]string
+}
+
+// Finalize closes old duties and fixes today's assignment. Historical duty
+// counts never influence the rotation.
 func Finalize(chat *store.Chat, today time.Time) *store.Member {
 	todayKey := today.Format(DateLayout)
 	for date, duties := range chat.Duties {
@@ -27,63 +34,143 @@ func Finalize(chat *store.Chat, today time.Time) *store.Member {
 		}
 		chat.Duties[date] = duties
 	}
-	for _, duty := range chat.Duties[todayKey] {
-		if credited(duty.Status) {
-			return chat.Members[duty.UserID]
-		}
+	if member := creditedMember(chat, today); member != nil {
+		return member
 	}
-	member := pick(chat, today, creditedCounts(chat), lastDuties(chat))
+	state := stateFromHistory(chat)
+	member := pick(chat, today, state)
 	if member != nil {
 		chat.Duties[todayKey] = append(chat.Duties[todayKey], store.Duty{UserID: member.UserID, Status: "scheduled"})
 	}
 	return member
 }
 
+// Preview simulates future days without changing the chat or rebuilding the
+// queue from duty totals.
 func Preview(chat *store.Chat, from time.Time, days int) []Day {
-	counts, last := creditedCounts(chat), lastDuties(chat)
+	state := stateFromHistory(chat)
 	result := make([]Day, 0, days)
 	for i := 0; i < days; i++ {
 		date := from.AddDate(0, 0, i)
-		var member *store.Member
-		for _, duty := range chat.Duties[date.Format(DateLayout)] {
-			if credited(duty.Status) {
-				member = chat.Members[duty.UserID]
-				break
-			}
-		}
+		member := creditedMember(chat, date)
 		if member == nil {
-			member = pick(chat, date, counts, last)
-			if member != nil {
-				counts[member.UserID]++
-				last[member.UserID] = date
-			}
+			member = pick(chat, date, state)
+		} else {
+			recordAssignment(state, member.UserID, date)
 		}
 		result = append(result, Day{Date: date, Member: member})
 	}
 	return result
 }
 
-func pick(chat *store.Chat, date time.Time, counts map[int64]int, last map[int64]time.Time) *store.Member {
-	candidates := make([]*store.Member, 0, len(chat.Members))
-	for _, member := range chat.Members {
-		if member.Active && !absent(chat, member.UserID, date) && !missedOn(chat, member.UserID, date) {
-			candidates = append(candidates, member)
-		}
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		a, b := candidates[i], candidates[j]
-		if counts[a.UserID] != counts[b.UserID] {
-			return counts[a.UserID] < counts[b.UserID]
-		}
-		if !last[a.UserID].Equal(last[b.UserID]) {
-			return last[a.UserID].Before(last[b.UserID])
-		}
-		return a.UserID < b.UserID
-	})
-	if len(candidates) == 0 {
+func pick(chat *store.Chat, date time.Time, state *planningState) *store.Member {
+	members := activeMembers(chat)
+	if len(members) == 0 {
 		return nil
 	}
-	return candidates[0]
+	if member := returnedMember(chat, members, date, state); member != nil {
+		recordAssignment(state, member.UserID, date)
+		return member
+	}
+	start := nextIndex(members, state.lastAssignedUserID)
+	if state.lastAssignedUserID != 0 && members[start].UserID == state.lastAssignedUserID {
+		start = (start + 1) % len(members)
+	}
+	for offset := 0; offset < len(members); offset++ {
+		member := members[(start+offset)%len(members)]
+		if available(chat, member.UserID, date) {
+			recordAssignment(state, member.UserID, date)
+			return member
+		}
+	}
+	return nil
+}
+
+// returnedMember gives one nearest duty to somebody who has come back after
+// an absence. Once that duty is recorded, the absence creates no further debt.
+func returnedMember(chat *store.Chat, members []*store.Member, date time.Time, state *planningState) *store.Member {
+	dateKey := date.Format(DateLayout)
+	for _, member := range members {
+		if !available(chat, member.UserID, date) {
+			continue
+		}
+		latestEndedAbsence := ""
+		for _, absence := range chat.Absences {
+			if absence.UserID == member.UserID && absence.To < dateKey && absence.To > latestEndedAbsence {
+				latestEndedAbsence = absence.To
+			}
+		}
+		if latestEndedAbsence != "" && state.lastDutyByUser[member.UserID] <= latestEndedAbsence {
+			return member
+		}
+	}
+	return nil
+}
+
+func activeMembers(chat *store.Chat) []*store.Member {
+	members := make([]*store.Member, 0, len(chat.Members))
+	for _, member := range chat.Members {
+		if member.Active {
+			members = append(members, member)
+		}
+	}
+	sort.Slice(members, func(i, j int) bool {
+		if members[i].JoinedAt != members[j].JoinedAt {
+			return members[i].JoinedAt < members[j].JoinedAt
+		}
+		return members[i].UserID < members[j].UserID
+	})
+	return members
+}
+
+func stateFromHistory(chat *store.Chat) *planningState {
+	state := &planningState{lastDutyByUser: make(map[int64]string)}
+	latestDate := ""
+	for date, duties := range chat.Duties {
+		for _, duty := range duties {
+			if !credited(duty.Status) {
+				continue
+			}
+			if date > state.lastDutyByUser[duty.UserID] {
+				state.lastDutyByUser[duty.UserID] = date
+			}
+			if date >= latestDate {
+				latestDate = date
+				state.lastAssignedUserID = duty.UserID
+			}
+		}
+	}
+	return state
+}
+
+func recordAssignment(state *planningState, userID int64, date time.Time) {
+	dateKey := date.Format(DateLayout)
+	state.lastAssignedUserID = userID
+	if dateKey > state.lastDutyByUser[userID] {
+		state.lastDutyByUser[userID] = dateKey
+	}
+}
+
+func nextIndex(members []*store.Member, userID int64) int {
+	for i, member := range members {
+		if member.UserID == userID {
+			return i
+		}
+	}
+	return 0
+}
+
+func creditedMember(chat *store.Chat, date time.Time) *store.Member {
+	for _, duty := range chat.Duties[date.Format(DateLayout)] {
+		if credited(duty.Status) {
+			return chat.Members[duty.UserID]
+		}
+	}
+	return nil
+}
+
+func available(chat *store.Chat, userID int64, date time.Time) bool {
+	return !absent(chat, userID, date) && !missedOn(chat, userID, date)
 }
 
 func missedOn(chat *store.Chat, userID int64, date time.Time) bool {
@@ -105,34 +192,6 @@ func absent(chat *store.Chat, userID int64, date time.Time) bool {
 	return false
 }
 
-func creditedCounts(chat *store.Chat) map[int64]int {
-	counts := make(map[int64]int)
-	for _, duties := range chat.Duties {
-		for _, duty := range duties {
-			if credited(duty.Status) {
-				counts[duty.UserID]++
-			}
-		}
-	}
-	return counts
-}
-
 func credited(status string) bool {
 	return status == "scheduled" || status == "completed"
-}
-
-func lastDuties(chat *store.Chat) map[int64]time.Time {
-	last := make(map[int64]time.Time)
-	for date, duties := range chat.Duties {
-		parsed, err := time.Parse(DateLayout, date)
-		if err != nil {
-			continue
-		}
-		for _, duty := range duties {
-			if parsed.After(last[duty.UserID]) {
-				last[duty.UserID] = parsed
-			}
-		}
-	}
-	return last
 }
