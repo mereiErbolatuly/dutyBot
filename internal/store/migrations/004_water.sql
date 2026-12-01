@@ -1,0 +1,2 @@
+ALTER TABLE chat_settings
+    ADD COLUMN IF NOT EXISTS water JSONB NOT NULL DEFAULT '{}';

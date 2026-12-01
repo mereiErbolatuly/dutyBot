@@ -35,6 +35,11 @@ const helpText = `<b>Бот дежурств</b>
 /cleaning — дата и зоны ближайшей уборки
 /clean_postpone [недель] — перенести уборку (по умолчанию на неделю)
 /clean_report — последние 5 уборок
+/water — чья очередь идти за водой
+/water_pairs — список пар по очереди
+/water_add @ник1 @ник2 — добавить пару
+/water_remove ID — удалить пару
+/water_done — подтвердить поход за водой
 /help — эта справка
 
 Будущие дни пересчитываются после каждого изменения.`
@@ -144,6 +149,10 @@ func (b *Bot) handle(ctx context.Context, m *message) {
 	}
 	if command == "start" || command == "help" {
 		b.reply(ctx, chatID, settings.TopicID, helpText)
+		return
+	}
+	if response, handled := b.handleWater(ctx, chatID, m.From.ID, settings.Water, command, args); handled {
+		b.reply(ctx, chatID, settings.TopicID, response)
 		return
 	}
 

@@ -10,6 +10,7 @@ import (
 type ChatSettings struct {
 	TopicID  int64
 	Cleaning CleaningSchedule
+	Water    WaterSchedule
 }
 
 type CleaningSchedule struct {
@@ -39,8 +40,8 @@ func (s *Store) Settings(parent context.Context, chatID int64) (ChatSettings, er
 	defer cancel()
 
 	settings := ChatSettings{}
-	err := s.pool.QueryRow(ctx, `SELECT topic_id, cleaning FROM chat_settings WHERE chat_id = $1`, chatID).
-		Scan(&settings.TopicID, &settings.Cleaning)
+	err := s.pool.QueryRow(ctx, `SELECT topic_id, cleaning, water FROM chat_settings WHERE chat_id = $1`, chatID).
+		Scan(&settings.TopicID, &settings.Cleaning, &settings.Water)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return settings, nil
 	}

@@ -24,10 +24,58 @@ func FuzzBotScenarios(f *testing.F) {
 		testSendMessageRequiresTopic(t)
 		testCleaningPlansForSixFiveAndFour(t)
 		testCleaningPostponementAndHistory(t)
+		testWaterPairRotation(t)
 		if databaseURL := os.Getenv("TEST_BOT_DATABASE_URL"); databaseURL != "" {
 			testBotNotificationCatchup(t, databaseURL)
 		}
 	})
+}
+
+func testWaterPairRotation(t *testing.T) {
+	t.Helper()
+	roster := map[int64]*store.Member{
+		1: {UserID: 1, Name: "Алия", Username: "aliya"},
+		2: {UserID: 2, Name: "Данияр", Username: "daniyar"},
+		3: {UserID: 3, Name: "Айжан"},
+		4: {UserID: 4, Name: "Арман С"},
+	}
+	water := store.WaterSchedule{}
+	if waterTurn(water, roster) != noWaterPairs {
+		t.Fatal("empty queue should offer to add a pair")
+	}
+	for _, args := range []string{"@ALIYA @daniyar", "Айжан | Арман С"} {
+		if message, ok := addWaterPair(&water, roster, args); !ok {
+			t.Fatal(message)
+		}
+	}
+	if _, ok := addWaterPair(&water, roster, "@aliya | Айжан"); ok {
+		t.Fatal("participant was added to two pairs")
+	}
+	initial := waterTurn(water, roster)
+	if !strings.Contains(initial, "@aliya + @daniyar") || !strings.HasSuffix(initial, "/water_done.") {
+		t.Fatalf("unexpected initial assignment: %s", initial)
+	}
+	if _, ok := finishWaterTurn(&water, roster, 3, ""); ok || waterTurn(water, roster) != initial {
+		t.Fatal("someone outside the pair changed the queue")
+	}
+	if _, ok := finishWaterTurn(&water, roster, 2, "1"); ok || waterTurn(water, roster) != initial {
+		t.Fatal("confirmation should use no trip number")
+	}
+	if message, ok := finishWaterTurn(&water, roster, 2, ""); !ok || !strings.Contains(message, "Айжан + Арман С") {
+		t.Fatalf("did not rotate the queue: %s", message)
+	}
+	if _, ok := finishWaterTurn(&water, roster, 1, ""); ok || water.Pairs[0].ID != 2 {
+		t.Fatal("the other member of the previous pair moved the queue again")
+	}
+	if message, ok := finishWaterTurn(&water, roster, 3, ""); !ok || !strings.Contains(message, "@aliya + @daniyar") {
+		t.Fatalf("did not wrap to the first pair: %s", message)
+	}
+	if message, ok := removeWaterPair(&water, "1"); !ok || water.Pairs[0].ID != 2 {
+		t.Fatalf("removing current pair did not advance the queue: %s, %+v", message, water)
+	}
+	if list := waterPairs(water, roster); !strings.Contains(list, "№2 — Айжан + Арман С (сейчас их очередь)") {
+		t.Fatalf("unexpected pair list: %s", list)
+	}
 }
 
 func testBotNotificationCatchup(t *testing.T, databaseURL string) {

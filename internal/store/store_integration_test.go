@@ -126,12 +126,30 @@ func testPostgresChatSettings(t *testing.T) {
 	if err := repository.SaveCleaning(ctx, chatID, cleaning, nil); err != nil {
 		t.Fatal(err)
 	}
+	if err := repository.UpdateWater(ctx, chatID, func(water *WaterSchedule) bool {
+		water.Pairs = []WaterPair{{ID: 1, UserIDs: [2]int64{10, 20}}}
+		water.NextPairID = 2
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := repository.BindTopic(ctx, chatID, 42); err != nil {
 		t.Fatal(err)
 	}
 	settings, err = repository.Settings(ctx, chatID)
 	if err != nil || settings.TopicID != 42 || settings.Cleaning.Date != cleaning.Date {
 		t.Fatalf("rebind reset cleaning state: %+v, %v", settings, err)
+	}
+	if err := repository.UpdateWater(ctx, chatID, func(water *WaterSchedule) bool {
+		water.NextPairID++
+		return false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	settings, err = repository.Settings(ctx, chatID)
+	if err != nil || settings.Water.NextPairID != 2 || len(settings.Water.Pairs) != 1 ||
+		settings.Water.Pairs[0].UserIDs != [2]int64{10, 20} {
+		t.Fatalf("water state did not survive rebind or a rejected edit: %+v, %v", settings, err)
 	}
 	tuesday, err := repository.CleaningCandidates(ctx, "2099-01-06", cleaning.Date, true)
 	if err != nil || !slices.Contains(tuesday, chatID) {
