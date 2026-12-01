@@ -1,0 +1,94 @@
+package store
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type ChatSettings struct {
+	TopicID  int64
+	Cleaning CleaningSchedule
+}
+
+type CleaningSchedule struct {
+	Date        string               `json:"date,omitempty"`
+	Round       int                  `json:"round,omitempty"`
+	EveSent     bool                 `json:"eve_sent,omitempty"`
+	DaySent     bool                 `json:"day_sent,omitempty"`
+	Assignments []CleaningAssignment `json:"assignments,omitempty"`
+	History     []CleaningRecord     `json:"history,omitempty"`
+}
+
+type CleaningRecord struct {
+	Date        string               `json:"date"`
+	Assignments []CleaningAssignment `json:"assignments"`
+}
+
+type CleaningAssignment struct {
+	UserID   int64  `json:"user_id"`
+	Name     string `json:"name"`
+	Username string `json:"username,omitempty"`
+	Zone     string `json:"zone"`
+}
+
+func (s *Store) Settings(parent context.Context, chatID int64) (ChatSettings, error) {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
+
+	settings := ChatSettings{}
+	err := s.pool.QueryRow(ctx, `SELECT topic_id, cleaning FROM chat_settings WHERE chat_id = $1`, chatID).
+		Scan(&settings.TopicID, &settings.Cleaning)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return settings, nil
+	}
+	return settings, err
+}
+
+func (s *Store) BindTopic(parent context.Context, chatID, topicID int64) error {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `INSERT INTO chats (chat_id) VALUES ($1) ON CONFLICT DO NOTHING`, chatID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO chat_settings (chat_id, topic_id) VALUES ($1, $2)
+		ON CONFLICT (chat_id) DO UPDATE SET topic_id = EXCLUDED.topic_id`, chatID, topicID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) SaveCleaning(parent context.Context, chatID int64, cleaning CleaningSchedule) error {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
+
+	result, err := s.pool.Exec(ctx, `UPDATE chat_settings SET cleaning = $2 WHERE chat_id = $1`, chatID, cleaning)
+	if err == nil && result.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	return err
+}
+
+func (s *Store) CleaningCandidates(parent context.Context, today, tomorrow string, remindersDue bool) ([]int64, error) {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT chat_id FROM chat_settings WHERE
+			(cleaning->>'date' < $1 AND cleaning ? 'assignments')
+			OR ($3 AND cleaning->>'date' = $1 AND NOT (cleaning ? 'day_sent'))
+			OR ($3 AND cleaning->>'date' = $2 AND NOT (cleaning ? 'eve_sent'))
+		ORDER BY chat_id`, today, tomorrow, remindersDue)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[int64])
+}

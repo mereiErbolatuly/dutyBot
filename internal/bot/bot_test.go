@@ -1,7 +1,11 @@
 package bot
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +20,95 @@ func FuzzBotScenarios(f *testing.F) {
 		testReportShowsCurrentMonthBeforePreviousMonth(t)
 		testReportOmitsMonthsWithoutData(t)
 		testDoneAndMissCommandsAreDisabled(t)
+		testSendMessageRequiresTopic(t)
+		testCleaningPlansForSixFiveAndFour(t)
+		testCleaningPostponementAndHistory(t)
 	})
+}
+
+func testSendMessageRequiresTopic(t *testing.T) {
+	t.Helper()
+	message := message{Chat: chat{Type: "supergroup"}, ThreadID: 12, IsTopicMessage: true}
+	if !message.inForumTopic() {
+		t.Fatal("expected forum topic")
+	}
+	message.IsTopicMessage = false
+	if message.inForumTopic() {
+		t.Fatal("a reply outside a forum topic must be ignored even if it has a thread ID")
+	}
+	calls := 0
+	b := Bot{log: slog.Default(), client: &http.Client{Transport: testTelegramTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if err := req.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if req.Form.Get("chat_id") != "-123" || req.Form.Get("message_thread_id") != "12" {
+			t.Fatalf("wrong destination: %v", req.Form)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	})}}
+	if b.reply(context.Background(), -123, 0, "test") || calls != 0 {
+		t.Fatal("must not send without a bound topic")
+	}
+	if !b.reply(context.Background(), -123, 12, "test") || calls != 1 {
+		t.Fatalf("sent %d requests, want 1", calls)
+	}
+}
+
+type testTelegramTransport func(*http.Request) (*http.Response, error)
+
+func (f testTelegramTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func testCleaningPlansForSixFiveAndFour(t *testing.T) {
+	t.Helper()
+	c := &store.Chat{Members: make(map[int64]*store.Member)}
+	for id := int64(1); id <= 6; id++ {
+		c.Members[id] = &store.Member{UserID: id, Name: "Name", Active: true, JoinedAt: "2026-12-01"}
+	}
+	c.Members[1].Username = "aliya"
+	date := "2026-12-09"
+	six, count := planCleaning(c, date, 0)
+	if count != 6 || len(six) != 6 || six[0].Zone != "түпкі комната" || six[0].UserID != 1 {
+		t.Fatalf("six participants: %d, %+v", count, six)
+	}
+	reminder := cleaningText("Сегодня уборка", date, six, count)
+	if !strings.Contains(reminder, `<a href="tg://user?id=1">@aliya</a>`) ||
+		!strings.Contains(reminder, `<a href="tg://user?id=2">Name</a>`) {
+		t.Fatalf("unexpected mentions in reminder: %q", reminder)
+	}
+	c.Absences = []store.Absence{{UserID: 1, From: date, To: date}}
+	five, count := planCleaning(c, date, 0)
+	rotated, _ := planCleaning(c, date, 1)
+	if count != 5 || len(five) != 5 || five[0].Zone != "түпкі комната + санузель 2" ||
+		five[0].UserID != 2 || rotated[3].Zone != "прихожка + санузель 1" || rotated[0].UserID != 3 {
+		t.Fatalf("five participants: %d, %+v / %+v", count, five, rotated)
+	}
+	c.Members[2].Active = false
+	if four, count := planCleaning(c, date, 0); count != 4 || len(four) != 0 {
+		t.Fatalf("four participants: %d, %+v", count, four)
+	}
+}
+
+func testCleaningPostponementAndHistory(t *testing.T) {
+	t.Helper()
+	date := mustDate(t, "2026-12-09")
+	cleaning := store.CleaningSchedule{Date: "2026-12-09", EveSent: true, DaySent: true}
+	if advanceCleaning(&cleaning, date.AddDate(0, 0, 1)) {
+		t.Fatal("understaffed cleaning must wait for manual postponement")
+	}
+	moveCleaning(&cleaning, date, date.AddDate(0, 0, 1), 2)
+	if cleaning.Date != "2026-12-23" || cleaning.EveSent || cleaning.DaySent {
+		t.Fatalf("postponed schedule: %+v", cleaning)
+	}
+	cleaning.History = make([]store.CleaningRecord, 5)
+	cleaning.Assignments = []store.CleaningAssignment{{UserID: 1, Name: "Alice", Zone: "кухня"}}
+	if !advanceCleaning(&cleaning, mustDate(t, "2026-12-24")) || cleaning.Date != "2027-01-06" ||
+		cleaning.Round != 1 || len(cleaning.History) != 5 || cleaning.History[0].Date != "2026-12-23" ||
+		len(cleaning.History[0].Assignments) != 1 || len(cleaning.Assignments) != 0 {
+		t.Fatalf("advanced schedule: %+v", cleaning)
+	}
 }
 
 func testReadCommandsDoNotMutateChat(t *testing.T) {

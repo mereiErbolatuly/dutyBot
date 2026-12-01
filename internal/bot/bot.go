@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dutyBot/internal/schedule"
@@ -29,6 +30,11 @@ const helpText = `<b>Бот дежурств</b>
 /absences — мои отсутствия
 /absence_delete ID — удалить отсутствие
 /report — отчет за текущий и прошлый месяц
+/duty_topic — привязать топик, в котором отправлена команда
+/clean_start ГГГГ-ММ-ДД — назначить первую уборку на среду
+/cleaning — дата и зоны ближайшей уборки
+/clean_postpone [недель] — перенести уборку (по умолчанию на неделю)
+/clean_report — последние 5 уборок
 /help — эта справка
 
 Будущие дни пересчитываются после каждого изменения.`
@@ -39,6 +45,7 @@ type Bot struct {
 	client   *http.Client
 	log      *slog.Logger
 	location *time.Location
+	mu       sync.Mutex
 }
 
 type update struct {
@@ -46,9 +53,11 @@ type update struct {
 	Message  *message `json:"message"`
 }
 type message struct {
-	Chat chat   `json:"chat"`
-	From user   `json:"from"`
-	Text string `json:"text"`
+	Chat           chat   `json:"chat"`
+	From           user   `json:"from"`
+	Text           string `json:"text"`
+	ThreadID       int64  `json:"message_thread_id"`
+	IsTopicMessage bool   `json:"is_topic_message"`
 }
 type chat struct {
 	ID    int64  `json:"id"`
@@ -109,22 +118,46 @@ func (b *Bot) Run(ctx context.Context) error {
 }
 
 func (b *Bot) handle(ctx context.Context, m *message) {
-	command, args := parseCommand(m.Text)
-	if command == "start" || command == "help" {
-		b.reply(ctx, m.Chat.ID, helpText)
+	if !m.inForumTopic() {
 		return
 	}
-	if m.Chat.Type == "private" {
-		b.reply(ctx, m.Chat.ID, "Добавьте меня в групповой чат и используйте команды там.")
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	command, args := parseCommand(m.Text)
+	chatID := m.Chat.ID
+	if command == "duty_topic" {
+		if err := b.store.BindTopic(ctx, chatID, m.ThreadID); err != nil {
+			b.log.Error("bind duty topic", "error", err)
+			return
+		}
+		b.reply(ctx, chatID, m.ThreadID, "✅ Топик привязан. Команды и напоминания теперь здесь. /help")
+		return
+	}
+	settings, err := b.store.Settings(ctx, chatID)
+	if err != nil {
+		b.log.Error("load chat settings", "error", err)
+		return
+	}
+	if m.ThreadID != settings.TopicID {
+		return
+	}
+	if command == "start" || command == "help" {
+		b.reply(ctx, chatID, settings.TopicID, helpText)
 		return
 	}
 
-	today := day(time.Now().In(b.location))
+	now := time.Now().In(b.location)
+	today := day(now)
+	if response, handled := b.handleCleaning(ctx, chatID, &settings.Cleaning, command, args, today); handled {
+		b.reply(ctx, chatID, settings.TopicID, response)
+		return
+	}
 	if isReadCommand(command) {
-		c, err := b.store.Get(ctx, m.Chat.ID)
+		c, err := b.store.Get(ctx, chatID)
 		if err != nil {
 			b.log.Error("read command", "command", command, "error", err)
-			b.reply(ctx, m.Chat.ID, "Не удалось получить данные. Попробуйте еще раз.")
+			b.reply(ctx, chatID, settings.TopicID, "Не удалось получить данные. Попробуйте еще раз.")
 			return
 		}
 		var response string
@@ -140,16 +173,16 @@ func (b *Bot) handle(ctx context.Context, m *message) {
 		case "report":
 			response = report(c, today)
 		}
-		b.reply(ctx, m.Chat.ID, response)
+		b.reply(ctx, chatID, settings.TopicID, response)
 		return
 	}
 	if !isWriteCommand(command) {
-		b.reply(ctx, m.Chat.ID, "Не знаю эту команду. Нажмите /help.")
+		b.reply(ctx, chatID, settings.TopicID, "Не знаю эту команду. Нажмите /help.")
 		return
 	}
 
 	var response string
-	err := b.store.Update(ctx, m.Chat.ID, func(c *store.Chat) error {
+	err = b.store.Update(ctx, chatID, func(c *store.Chat) error {
 		c.Title = m.Chat.Title
 		schedule.Finalize(c, today)
 		switch command {
@@ -170,7 +203,14 @@ func (b *Bot) handle(ctx context.Context, m *message) {
 		b.log.Error("handle command", "error", err)
 		response = "Не удалось сохранить изменения. Попробуйте еще раз."
 	}
-	b.reply(ctx, m.Chat.ID, response)
+	b.reply(ctx, chatID, settings.TopicID, response)
+	if err == nil && now.Hour() >= cleaningReminderHour && settings.Cleaning.Date == today.Format(schedule.DateLayout) {
+		b.checkCleaning(ctx, chatID, settings, today, true)
+	}
+}
+
+func (m *message) inForumTopic() bool {
+	return m.Chat.Type == "supergroup" && m.IsTopicMessage && m.ThreadID > 1
 }
 
 func isReadCommand(command string) bool {
@@ -400,6 +440,7 @@ func (b *Bot) dailyLoop(ctx context.Context) {
 	lastDate := time.Now().In(b.location).Format(schedule.DateLayout)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	b.checkCleanings(ctx, time.Now().In(b.location))
 	for {
 		select {
 		case <-ctx.Done():
@@ -407,28 +448,44 @@ func (b *Bot) dailyLoop(ctx context.Context) {
 		case now := <-ticker.C:
 			now = now.In(b.location)
 			current := now.Format(schedule.DateLayout)
-			if current == lastDate {
-				continue
-			}
-			lastDate = current
-			chatIDs, err := b.store.ChatIDs(ctx)
-			if err != nil {
-				b.log.Error("list chats for daily assignment", "error", err)
-				continue
-			}
-			for _, chatID := range chatIDs {
-				var member *store.Member
-				err := b.store.Update(ctx, chatID, func(c *store.Chat) error { member = schedule.Finalize(c, day(now)); return nil })
+			if current != lastDate {
+				chatIDs, err := b.store.ChatIDs(ctx)
 				if err != nil {
-					b.log.Error("daily assignment", "error", err)
-					continue
-				}
-				if member != nil {
-					b.reply(ctx, chatID, "🌅 Новый день! Сегодня дежурит: <b>"+mention(member)+"</b>")
+					b.log.Error("list chats for daily assignment", "error", err)
+				} else {
+					lastDate = current
+					for _, chatID := range chatIDs {
+						b.announceDuty(ctx, chatID, day(now))
+					}
 				}
 			}
+			b.checkCleanings(ctx, now)
 		}
 	}
+}
+
+func (b *Bot) announceDuty(ctx context.Context, chatID int64, today time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	member := (*store.Member)(nil)
+	err := b.store.Update(ctx, chatID, func(c *store.Chat) error {
+		member = schedule.Finalize(c, today)
+		return nil
+	})
+	if err != nil {
+		b.log.Error("daily assignment", "error", err)
+		return
+	}
+	if member == nil {
+		return
+	}
+	settings, err := b.store.Settings(ctx, chatID)
+	if err != nil {
+		b.log.Error("load duty topic", "error", err)
+		return
+	}
+	b.reply(ctx, chatID, settings.TopicID, "🌅 Новый день! Сегодня дежурит: <b>"+mention(member)+"</b>")
 }
 
 func (b *Bot) getUpdates(ctx context.Context, offset int64) ([]update, error) {
@@ -440,11 +497,21 @@ func (b *Bot) getUpdates(ctx context.Context, offset int64) ([]update, error) {
 	return result, nil
 }
 
-func (b *Bot) reply(ctx context.Context, chatID int64, text string) {
-	form := url.Values{"chat_id": {strconv.FormatInt(chatID, 10)}, "text": {text}, "parse_mode": {"HTML"}, "disable_web_page_preview": {"true"}}
+func (b *Bot) reply(ctx context.Context, chatID, topicID int64, text string) bool {
+	if topicID <= 1 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	form := url.Values{
+		"chat_id": {strconv.FormatInt(chatID, 10)}, "message_thread_id": {strconv.FormatInt(topicID, 10)},
+		"text": {text}, "parse_mode": {"HTML"}, "disable_web_page_preview": {"true"},
+	}
 	if err := b.call(ctx, "sendMessage", form, nil); err != nil {
 		b.log.Error("send message", "error", err)
+		return false
 	}
+	return true
 }
 
 func (b *Bot) call(ctx context.Context, method string, form url.Values, target any) error {

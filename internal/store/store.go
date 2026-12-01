@@ -2,7 +2,7 @@ package store
 
 import (
 	"context"
-	_ "embed"
+	"embed"
 	"fmt"
 	"time"
 
@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-//go:embed migrations/001_init.sql
-var initialMigration string
+//go:embed migrations/*.sql
+var migrations embed.FS
 
 const queryTimeout = 10 * time.Second
 
@@ -64,11 +64,28 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
-	if _, err := pool.Exec(ctx, initialMigration); err != nil {
+	if err := applyMigrations(ctx, pool); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("apply database migration: %w", err)
+		return nil, err
 	}
 	return &Store{pool: pool}, nil
+}
+
+func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	files, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		sql, err := migrations.ReadFile("migrations/" + file.Name())
+		if err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			return fmt.Errorf("apply %s: %w", file.Name(), err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() {

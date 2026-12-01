@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -15,7 +16,56 @@ func FuzzPostgresIntegration(f *testing.F) {
 	f.Fuzz(func(t *testing.T, _ uint8) {
 		testPostgresRoundTrip(t)
 		testPostgresGetDoesNotCreateChat(t)
+		testPostgresChatSettings(t)
 	})
+}
+
+func testPostgresChatSettings(t *testing.T) {
+	ctx := context.Background()
+	repository, err := Open(ctx, os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	chatID := -time.Now().UnixNano()
+	defer repository.pool.Exec(ctx, `DELETE FROM chats WHERE chat_id = $1`, chatID)
+
+	settings, err := repository.Settings(ctx, chatID)
+	if err != nil || settings.TopicID != 0 {
+		t.Fatalf("unbound topic: %+v, %v", settings, err)
+	}
+	if err := repository.BindTopic(ctx, chatID, 21); err != nil {
+		t.Fatal(err)
+	}
+	cleaning := CleaningSchedule{Date: "2099-01-07"}
+	if err := repository.SaveCleaning(ctx, chatID, cleaning); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.BindTopic(ctx, chatID, 42); err != nil {
+		t.Fatal(err)
+	}
+	settings, err = repository.Settings(ctx, chatID)
+	if err != nil || settings.TopicID != 42 || settings.Cleaning.Date != cleaning.Date {
+		t.Fatalf("rebind reset cleaning state: %+v, %v", settings, err)
+	}
+	tuesday, err := repository.CleaningCandidates(ctx, "2099-01-06", cleaning.Date, true)
+	if err != nil || !slices.Contains(tuesday, chatID) {
+		t.Fatalf("day-before reminder candidate missing: %v, %v", tuesday, err)
+	}
+	cleaning.EveSent = true
+	cleaning.DaySent = true
+	cleaning.Assignments = []CleaningAssignment{{UserID: 1, Name: "Alice", Zone: "кухня"}}
+	if err := repository.SaveCleaning(ctx, chatID, cleaning); err != nil {
+		t.Fatal(err)
+	}
+	wednesday, err := repository.CleaningCandidates(ctx, cleaning.Date, "2099-01-08", true)
+	if err != nil || slices.Contains(wednesday, chatID) {
+		t.Fatalf("already sent reminder returned: %v, %v", wednesday, err)
+	}
+	thursday, err := repository.CleaningCandidates(ctx, "2099-01-08", "2099-01-09", false)
+	if err != nil || !slices.Contains(thursday, chatID) {
+		t.Fatalf("history rollover candidate missing: %v, %v", thursday, err)
+	}
 }
 
 func testPostgresRoundTrip(t *testing.T) {
