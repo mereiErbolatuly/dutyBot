@@ -70,7 +70,7 @@ func (b *Bot) handleCleaning(ctx context.Context, chatID int64, cleaning *store.
 		}
 		moveCleaning(cleaning, date, today, weeks)
 	}
-	if err := b.store.SaveCleaning(ctx, chatID, *cleaning); err != nil {
+	if err := b.store.SaveCleaning(ctx, chatID, *cleaning, nil); err != nil {
 		b.log.Error("save cleaning schedule", "error", err)
 		return "Не удалось сохранить изменения. Попробуйте еще раз.", true
 	}
@@ -92,8 +92,8 @@ func moveCleaning(cleaning *store.CleaningSchedule, date, today time.Time, weeks
 
 func resetCleaningDate(cleaning *store.CleaningSchedule, date time.Time) {
 	cleaning.Date = date.Format(schedule.DateLayout)
-	cleaning.EveSent = false
-	cleaning.DaySent = false
+	cleaning.EveQueued = false
+	cleaning.DayQueued = false
 	cleaning.Assignments = nil
 }
 
@@ -224,19 +224,22 @@ func (b *Bot) checkCleanings(ctx context.Context, now time.Time) {
 	}
 }
 
-// checkCleaning is serialized with commands by b.mu. It only acknowledges
-// reminders that Telegram accepted, so temporary failures get retried.
+// checkCleaning is serialized with commands by b.mu. The schedule and its
+// reminder are saved together before the delivery loop sees either change.
 func (b *Bot) checkCleaning(ctx context.Context, chatID int64, settings store.ChatSettings, today time.Time, remindersDue bool) {
 	cleaning := settings.Cleaning
-	if advanceCleaning(&cleaning, today) && !b.saveCleaning(ctx, chatID, cleaning) {
-		return
+	if advanceCleaning(&cleaning, today) {
+		if err := b.store.SaveCleaning(ctx, chatID, cleaning, nil); err != nil {
+			b.log.Error("advance cleaning schedule", "error", err)
+			return
+		}
 	}
 	if !remindersDue || settings.TopicID == 0 {
 		return
 	}
 	isToday := cleaning.Date == today.Format(schedule.DateLayout)
 	isTomorrow := cleaning.Date == today.AddDate(0, 0, 1).Format(schedule.DateLayout)
-	if !isToday && (!isTomorrow || cleaning.EveSent) {
+	if !isToday && (!isTomorrow || cleaning.EveQueued) {
 		return
 	}
 
@@ -247,37 +250,31 @@ func (b *Bot) checkCleaning(ctx context.Context, chatID int64, settings store.Ch
 	}
 	assignments, count := planCleaning(c, cleaning.Date, cleaning.Round)
 	title := "Завтра уборка"
+	kind := store.CleaningEveNotice
 	if isToday {
+		kind = store.CleaningDayNotice
 		title = "Сегодня уборка"
 		if !slices.Equal(assignments, cleaning.Assignments) {
-			if cleaning.DaySent {
+			if cleaning.DayQueued {
 				title = "Обновление уборки на сегодня"
 			}
 			cleaning.Assignments = assignments
-			cleaning.DaySent = false
-			if !b.saveCleaning(ctx, chatID, cleaning) {
-				return
-			}
+			cleaning.DayQueued = false
 		}
-		if cleaning.DaySent {
+		if cleaning.DayQueued {
 			return
 		}
-	}
-	if !b.reply(ctx, chatID, settings.TopicID, cleaningText(title, cleaning.Date, assignments, count)) {
-		return
-	}
-	if isToday {
-		cleaning.DaySent = true
+		cleaning.DayQueued = true
 	} else {
-		cleaning.EveSent = true
+		cleaning.EveQueued = true
 	}
-	b.saveCleaning(ctx, chatID, cleaning)
-}
-
-func (b *Bot) saveCleaning(ctx context.Context, chatID int64, cleaning store.CleaningSchedule) bool {
-	if err := b.store.SaveCleaning(ctx, chatID, cleaning); err != nil {
-		b.log.Error("save cleaning state", "error", err)
-		return false
+	notice := store.Notification{
+		Kind:      kind,
+		Date:      cleaning.Date,
+		Text:      cleaningText(title, cleaning.Date, assignments, count),
+		ExpiresAt: today.AddDate(0, 0, 1),
 	}
-	return true
+	if err := b.store.SaveCleaning(ctx, chatID, cleaning, &notice); err != nil {
+		b.log.Error("queue cleaning reminder", "error", err)
+	}
 }

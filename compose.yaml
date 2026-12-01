@@ -1,6 +1,8 @@
+name: dutybot
+
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:15
     restart: unless-stopped
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-dutybot}"
@@ -9,7 +11,7 @@ services:
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
     volumes:
-      - dutybot-postgres-data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dutybot} -d ${POSTGRES_DB:-dutybot}"]
       interval: 5s
@@ -32,4 +34,4 @@ services:
       - "${PORT:-8080}:8080"
 
 volumes:
-  dutybot-postgres-data:
+  postgres_data:

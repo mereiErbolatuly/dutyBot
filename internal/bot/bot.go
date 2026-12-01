@@ -436,58 +436,6 @@ func cancelToday(c *store.Chat, userID int64, today time.Time) {
 	}
 }
 
-func (b *Bot) dailyLoop(ctx context.Context) {
-	lastDate := time.Now().In(b.location).Format(schedule.DateLayout)
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	b.checkCleanings(ctx, time.Now().In(b.location))
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			now = now.In(b.location)
-			current := now.Format(schedule.DateLayout)
-			if current != lastDate {
-				chatIDs, err := b.store.ChatIDs(ctx)
-				if err != nil {
-					b.log.Error("list chats for daily assignment", "error", err)
-				} else {
-					lastDate = current
-					for _, chatID := range chatIDs {
-						b.announceDuty(ctx, chatID, day(now))
-					}
-				}
-			}
-			b.checkCleanings(ctx, now)
-		}
-	}
-}
-
-func (b *Bot) announceDuty(ctx context.Context, chatID int64, today time.Time) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	member := (*store.Member)(nil)
-	err := b.store.Update(ctx, chatID, func(c *store.Chat) error {
-		member = schedule.Finalize(c, today)
-		return nil
-	})
-	if err != nil {
-		b.log.Error("daily assignment", "error", err)
-		return
-	}
-	if member == nil {
-		return
-	}
-	settings, err := b.store.Settings(ctx, chatID)
-	if err != nil {
-		b.log.Error("load duty topic", "error", err)
-		return
-	}
-	b.reply(ctx, chatID, settings.TopicID, "🌅 Новый день! Сегодня дежурит: <b>"+mention(member)+"</b>")
-}
-
 func (b *Bot) getUpdates(ctx context.Context, offset int64) ([]update, error) {
 	form := url.Values{"offset": {strconv.FormatInt(offset, 10)}, "timeout": {"30"}, "allowed_updates": {`["message"]`}}
 	var result []update
@@ -522,7 +470,10 @@ func (b *Bot) call(ctx context.Context, method string, form url.Values, target a
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return err
+		if transportErr, ok := err.(*url.Error); ok {
+			err = transportErr.Err
+		}
+		return fmt.Errorf("telegram %s: %w", method, err)
 	}
 	defer resp.Body.Close()
 	var envelope apiResponse

@@ -120,6 +120,12 @@ func (s *Store) Get(parent context.Context, chatID int64) (*Chat, error) {
 // Update locks one chat, loads its state, applies fn and saves all changes in
 // a single PostgreSQL transaction.
 func (s *Store) Update(parent context.Context, chatID int64, fn func(*Chat) error) error {
+	return s.UpdateWithNotification(parent, chatID, func(chat *Chat) (*Notification, error) {
+		return nil, fn(chat)
+	})
+}
+
+func (s *Store) UpdateWithNotification(parent context.Context, chatID int64, fn func(*Chat) (*Notification, error)) error {
 	ctx, cancel := context.WithTimeout(parent, queryTimeout)
 	defer cancel()
 
@@ -135,11 +141,17 @@ func (s *Store) Update(parent context.Context, chatID int64, fn func(*Chat) erro
 	if err != nil {
 		return err
 	}
-	if err := fn(chat); err != nil {
+	notification, err := fn(chat)
+	if err != nil {
 		return err
 	}
 	if err := saveChat(ctx, tx, chatID, chat); err != nil {
 		return err
+	}
+	if notification != nil {
+		if err := enqueueNotification(ctx, tx, chatID, *notification); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit chat %d: %w", chatID, err)

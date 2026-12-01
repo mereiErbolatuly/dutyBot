@@ -13,10 +13,11 @@ type ChatSettings struct {
 }
 
 type CleaningSchedule struct {
-	Date        string               `json:"date,omitempty"`
-	Round       int                  `json:"round,omitempty"`
-	EveSent     bool                 `json:"eve_sent,omitempty"`
-	DaySent     bool                 `json:"day_sent,omitempty"`
+	Date  string `json:"date,omitempty"`
+	Round int    `json:"round,omitempty"`
+	// The JSON keys remain compatible with reminders sent before the outbox.
+	EveQueued   bool                 `json:"eve_sent,omitempty"`
+	DayQueued   bool                 `json:"day_sent,omitempty"`
 	Assignments []CleaningAssignment `json:"assignments,omitempty"`
 	History     []CleaningRecord     `json:"history,omitempty"`
 }
@@ -66,15 +67,34 @@ func (s *Store) BindTopic(parent context.Context, chatID, topicID int64) error {
 	return tx.Commit(ctx)
 }
 
-func (s *Store) SaveCleaning(parent context.Context, chatID int64, cleaning CleaningSchedule) error {
+func (s *Store) SaveCleaning(parent context.Context, chatID int64, cleaning CleaningSchedule, notice *Notification) error {
 	ctx, cancel := context.WithTimeout(parent, queryTimeout)
 	defer cancel()
 
-	result, err := s.pool.Exec(ctx, `UPDATE chat_settings SET cleaning = $2 WHERE chat_id = $1`, chatID, cleaning)
-	if err == nil && result.RowsAffected() == 0 {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	result, err := tx.Exec(ctx, `UPDATE chat_settings SET cleaning = $2 WHERE chat_id = $1`, chatID, cleaning)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
 		return pgx.ErrNoRows
 	}
-	return err
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM notifications
+		WHERE chat_id = $1 AND kind IN ('cleaning_eve', 'cleaning_day') AND sent_at IS NULL
+		  AND event_date::text <> $2`, chatID, cleaning.Date); err != nil {
+		return err
+	}
+	if notice != nil {
+		if err := enqueueNotification(ctx, tx, chatID, *notice); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) CleaningCandidates(parent context.Context, today, tomorrow string, remindersDue bool) ([]int64, error) {

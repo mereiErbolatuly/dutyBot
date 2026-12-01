@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +24,66 @@ func FuzzBotScenarios(f *testing.F) {
 		testSendMessageRequiresTopic(t)
 		testCleaningPlansForSixFiveAndFour(t)
 		testCleaningPostponementAndHistory(t)
+		if databaseURL := os.Getenv("TEST_BOT_DATABASE_URL"); databaseURL != "" {
+			testBotNotificationCatchup(t, databaseURL)
+		}
 	})
+}
+
+func testBotNotificationCatchup(t *testing.T, databaseURL string) {
+	t.Helper()
+	ctx := context.Background()
+	repository, err := store.Open(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	chatID := -time.Now().UnixNano()
+	const topicID = 12
+	if err := repository.BindTopic(ctx, chatID, topicID); err != nil {
+		t.Fatal(err)
+	}
+	today := day(time.Now().UTC())
+	date := today.Format("2006-01-02")
+	if err := repository.Update(ctx, chatID, func(c *store.Chat) error {
+		c.Members[1] = &store.Member{UserID: 1, Name: "Alice", Username: "aliya", Active: true, JoinedAt: date}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.SaveCleaning(ctx, chatID, store.CleaningSchedule{Date: date}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	oldBot := Bot{store: repository, location: time.UTC, log: slog.Default()}
+	oldBot.checkCleanings(ctx, today.Add(8*time.Hour))
+	if _, ok, err := repository.ClaimNotification(ctx); err != nil || ok {
+		t.Fatalf("notification queued before cleaning reminder time: %v, %v", ok, err)
+	}
+
+	messages := make(map[string]int)
+	restartedBot := Bot{store: repository, location: time.UTC, log: slog.Default()}
+	restartedBot.client = &http.Client{Transport: testTelegramTransport(func(req *http.Request) (*http.Response, error) {
+		if err := req.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if req.Form.Get("message_thread_id") != "12" {
+			t.Fatalf("wrong topic: %v", req.Form)
+		}
+		messages[req.Form.Get("text")]++
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	})}
+	for range 2 {
+		restartedBot.queueDuties(ctx, today)
+		restartedBot.checkCleanings(ctx, today.Add(12*time.Hour))
+		for restartedBot.deliverNotification(ctx) {
+		}
+	}
+	duty := "🌅 Новый день! Сегодня дежурит: <b>@aliya</b>"
+	cleaning := cleaningText("Сегодня уборка", date, nil, 1)
+	if len(messages) != 2 || messages[duty] != 1 || messages[cleaning] != 1 {
+		t.Fatalf("missed or duplicate notifications after restart: %v", messages)
+	}
 }
 
 func testSendMessageRequiresTopic(t *testing.T) {
@@ -94,12 +154,12 @@ func testCleaningPlansForSixFiveAndFour(t *testing.T) {
 func testCleaningPostponementAndHistory(t *testing.T) {
 	t.Helper()
 	date := mustDate(t, "2026-12-09")
-	cleaning := store.CleaningSchedule{Date: "2026-12-09", EveSent: true, DaySent: true}
+	cleaning := store.CleaningSchedule{Date: "2026-12-09", EveQueued: true, DayQueued: true}
 	if advanceCleaning(&cleaning, date.AddDate(0, 0, 1)) {
 		t.Fatal("understaffed cleaning must wait for manual postponement")
 	}
 	moveCleaning(&cleaning, date, date.AddDate(0, 0, 1), 2)
-	if cleaning.Date != "2026-12-23" || cleaning.EveSent || cleaning.DaySent {
+	if cleaning.Date != "2026-12-23" || cleaning.EveQueued || cleaning.DayQueued {
 		t.Fatalf("postponed schedule: %+v", cleaning)
 	}
 	cleaning.History = make([]store.CleaningRecord, 5)
